@@ -286,6 +286,11 @@ function createSetupStore<
   // avoid triggering too many listeners
   // https://github.com/vuejs/pinia/issues/1129
   let activeListener: symbol | undefined
+  // Tracks the outermost $patch currently applying its mutation. A $patch call
+  // made synchronously from inside another patch's mutator (or from a patch
+  // object getter) is nested: it only applies its changes and is folded into
+  // the outer patch's single notification instead of emitting its own event.
+  let patchDepth = 0
   function $patch(stateMutation: (state: UnwrapRef<S>) => void): void
   function $patch(partialState: _DeepPartial<UnwrapRef<S>>): void
   function $patch(
@@ -293,28 +298,50 @@ function createSetupStore<
       | _DeepPartial<UnwrapRef<S>>
       | ((state: UnwrapRef<S>) => void)
   ): void {
+    const patchState = pinia.state.value[$id]
+
+    // Nested patch within an outer patch's callback: apply the mutation only.
+    // The outer call owns pausing the watchers, collecting the debugger events
+    // and dispatching the subscription mutation, so all changes are reported as
+    // one event with the outer patch's semantics.
+    if (patchDepth > 0) {
+      if (typeof partialStateOrMutator === 'function') {
+        partialStateOrMutator(patchState as UnwrapRef<S>)
+      } else {
+        mergeReactiveObjects(patchState, partialStateOrMutator)
+      }
+      return
+    }
+
     let subscriptionMutation: SubscriptionCallbackMutation<S>
+    patchDepth += 1
     isListening = isSyncListening = false
     // reset the debugger events since patches are sync
     /* istanbul ignore else */
     if (__DEV__) {
       debuggerEvents = []
     }
-    if (typeof partialStateOrMutator === 'function') {
-      partialStateOrMutator(pinia.state.value[$id] as UnwrapRef<S>)
-      subscriptionMutation = {
-        type: MutationType.patchFunction,
-        storeId: $id,
-        events: debuggerEvents as DebuggerEvent[],
+    try {
+      if (typeof partialStateOrMutator === 'function') {
+        partialStateOrMutator(patchState as UnwrapRef<S>)
+        subscriptionMutation = {
+          type: MutationType.patchFunction,
+          storeId: $id,
+          events: debuggerEvents as DebuggerEvent[],
+        }
+      } else {
+        mergeReactiveObjects(patchState, partialStateOrMutator)
+        subscriptionMutation = {
+          type: MutationType.patchObject,
+          payload: partialStateOrMutator,
+          storeId: $id,
+          events: debuggerEvents as DebuggerEvent[],
+        }
       }
-    } else {
-      mergeReactiveObjects(pinia.state.value[$id], partialStateOrMutator)
-      subscriptionMutation = {
-        type: MutationType.patchObject,
-        payload: partialStateOrMutator,
-        storeId: $id,
-        events: debuggerEvents as DebuggerEvent[],
-      }
+    } finally {
+      // always release the nesting guard so a throwing patch cannot coalesce
+      // later, unrelated patches
+      patchDepth -= 1
     }
     const myListenerId = (activeListener = Symbol())
     nextTick().then(() => {
@@ -327,7 +354,7 @@ function createSetupStore<
     triggerSubscriptions(
       subscriptions,
       subscriptionMutation,
-      pinia.state.value[$id] as UnwrapRef<S>
+      patchState as UnwrapRef<S>
     )
   }
 
