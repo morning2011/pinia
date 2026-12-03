@@ -6,5 +6,13 @@ export const useWithSkipHydrateStore = defineStore('with-skip-hydrate', () => {
       text: 'I should not be serialized or hydrated',
     })
   )
-  return { skipped }
+
+  const nested = reactive({
+    skipped: skipHydrate({
+      text: 'I should not be serialized or hydrated when nested',
+    }),
+    kept: 'I should be serialized and hydrated',
+  })
+
+  return { skipped, nested }
 })

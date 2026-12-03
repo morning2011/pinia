@@ -597,5 +597,128 @@ describe('State', () => {
       main.items.push(4)
       expect(main.items).toEqual([4])
     })
+
+    it('skips hydration of nested values pruned from the payload', () => {
+      const pinia = createPinia()
+      // Nuxt payload plugin removes skipped values and revives them as
+      // `undefined`
+      pinia.state.value.main = {
+        nested: { skipped: undefined, kept: 'from server' },
+      }
+
+      setActivePinia(pinia)
+
+      const useMain = defineStore('main', () => ({
+        nested: reactive({
+          skipped: skipHydrate({ text: 'client side' }),
+          kept: 'client',
+        }),
+      }))
+
+      const main = useMain()
+
+      // the skipped value keeps its client-side value instead of being
+      // overwritten by the pruned payload
+      expect(main.nested.skipped).toEqual({ text: 'client side' })
+      expect(main.nested.kept).toBe('from server')
+    })
+
+    it('skips hydration of nested values present in the initial state', () => {
+      const pinia = createPinia()
+      // plain JSON rendering keeps skipped values in the serialized state
+      pinia.state.value.main = {
+        nested: {
+          skipped: { text: 'from server' },
+          kept: 'from server',
+          deep: { skipped: { text: 'from server' }, kept: 'from server' },
+        },
+      }
+
+      setActivePinia(pinia)
+
+      const useMain = defineStore('main', () => ({
+        nested: reactive({
+          skipped: skipHydrate({ text: 'client side' }),
+          kept: 'client',
+          deep: {
+            skipped: skipHydrate({ text: 'client side' }),
+            kept: 'client',
+          },
+        }),
+      }))
+
+      const main = useMain()
+
+      expect(main.nested.skipped).toEqual({ text: 'client side' })
+      expect(main.nested.kept).toBe('from server')
+      expect(main.nested.deep.skipped).toEqual({ text: 'client side' })
+      expect(main.nested.deep.kept).toBe('from server')
+    })
+
+    it('skips hydration of nested refs marked with skipHydrate', () => {
+      const pinia = createPinia()
+      pinia.state.value.main = {
+        nested: { skipped: 'from server', kept: 'from server' },
+      }
+
+      setActivePinia(pinia)
+
+      const useMain = defineStore('main', () => ({
+        nested: reactive({
+          skipped: skipHydrate(ref('client side')),
+          kept: 'client',
+        }),
+      }))
+
+      const main = useMain()
+
+      expect(main.nested.skipped).toBe('client side')
+      expect(main.nested.kept).toBe('from server')
+    })
+
+    it('still patches nested values marked with skipHydrate', () => {
+      const pinia = createPinia()
+      pinia.state.value.main = {
+        nested: { skipped: undefined, kept: 'from server' },
+      }
+
+      setActivePinia(pinia)
+
+      const useMain = defineStore('main', () => ({
+        nested: reactive({
+          skipped: skipHydrate({ text: 'client side' }),
+          kept: 'client',
+        }),
+      }))
+
+      const main = useMain()
+
+      main.$patch({ nested: { skipped: { text: 'patched' } } })
+      expect(main.nested.skipped).toEqual({ text: 'patched' })
+      main.$patch((state) => {
+        state.nested.skipped = { text: 'patched again' }
+      })
+      expect(main.nested.skipped).toEqual({ text: 'patched again' })
+    })
+
+    it('keeps skipped values in the serialized state', () => {
+      const pinia = createPinia()
+      setActivePinia(pinia)
+
+      const useMain = defineStore('main', () => ({
+        skipped: skipHydrate(ref({ text: 'client side' })),
+        nested: reactive({
+          skipped: skipHydrate({ text: 'nested' }),
+          kept: 'client',
+        }),
+      }))
+
+      useMain()
+
+      // plain JSON rendering still includes skipped values
+      expect(JSON.stringify(pinia.state.value.main)).toBe(
+        '{"skipped":{"text":"client side"},"nested":{"skipped":{"text":"nested"},"kept":"client"}}'
+      )
+    })
   })
 })

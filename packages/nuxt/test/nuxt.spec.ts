@@ -32,6 +32,7 @@ describe('Nuxt', async () => {
     const html = await $fetch('/skip-hydrate')
     expect(html).not.toContain('I should not be serialized or hydrated')
     expect(html).toContain('skipHydrate-wrapped state is correct')
+    expect(html).toContain('nested skipHydrate-wrapped state is correct')
   })
 
   it('can auto import from layers', async () => {

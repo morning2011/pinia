@@ -80,7 +80,15 @@ interface MarkedAction<Fn extends _Method = _Method> {
 
 function mergeReactiveObjects<
   T extends Record<any, unknown> | Map<unknown, unknown> | Set<unknown>,
->(target: T, patchToApply: _DeepPartial<T>): T {
+>(
+  target: T,
+  patchToApply: _DeepPartial<T>,
+  // during hydration, values marked with `skipHydrate()` must keep their
+  // local value: they are removed from the payload (e.g. by the Nuxt payload
+  // plugin) and merging them back would diverge server and client states.
+  // `$patch()` keeps merging everything, so this is only set while hydrating
+  isHydration: boolean = false
+): T {
   // Handle Map instances
   if (target instanceof Map && patchToApply instanceof Map) {
     patchToApply.forEach((value, key) => target.set(key, value))
@@ -92,6 +100,9 @@ function mergeReactiveObjects<
   // no need to go through symbols because they cannot be serialized anyway
   for (const key in patchToApply) {
     if (!Object.hasOwn(patchToApply, key)) continue
+    // skip values marked with `skipHydrate()`. Use the raw target to find
+    // the marker on refs before they get unwrapped by the reactive proxy
+    if (isHydration && !shouldHydrate(toRaw(target)[key])) continue
     const subPatch = patchToApply[key]
     const targetValue = target[key]
     if (
@@ -99,12 +110,14 @@ function mergeReactiveObjects<
       isPlainObject(subPatch) &&
       Object.hasOwn(target, key) &&
       !isRef(subPatch) &&
-      !isReactive(subPatch)
+      // the initial state is reactive but must be treated as plain data to
+      // recursively hydrate nested values
+      !(isReactive(subPatch) && !isHydration)
     ) {
       // NOTE: here I wanted to warn about inconsistent types but it's not possible because in setup stores one might
       // start the value of a property as a certain type e.g. a Map, and then for some reason, during SSR, change that
       // to `undefined`. When trying to hydrate, we want to override the Map with `undefined`.
-      target[key] = mergeReactiveObjects(targetValue, subPatch)
+      target[key] = mergeReactiveObjects(targetValue, subPatch, isHydration)
       const targetRef = toRaw(target)[key]
       if (isRef(targetRef) && isShallow(targetRef)) triggerRef(targetRef)
     } else {
@@ -539,7 +552,7 @@ function createSetupStore<
             }
             // probably a reactive object, lets recursively assign.
             // @ts-expect-error: prop is unknown
-            mergeReactiveObjects(prop, initialState[key])
+            mergeReactiveObjects(prop, initialState[key], true)
           }
         }
         // transfer the ref to the pinia state to keep everything in sync
