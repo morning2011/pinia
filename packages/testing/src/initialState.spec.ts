@@ -2,7 +2,15 @@ import { describe, it, expect } from 'vitest'
 import { createTestingPinia, TestingOptions } from './testing'
 import { defineStore } from 'pinia'
 import { mount } from '@vue/test-utils'
-import { computed, defineComponent, effect, ref, shallowRef } from 'vue'
+import {
+  computed,
+  defineComponent,
+  effect,
+  reactive,
+  ref,
+  shallowRef,
+  toRaw,
+} from 'vue'
 
 describe('Testing: initial state', () => {
   const useCounter = defineStore('counter', {
@@ -122,5 +130,61 @@ describe('Testing: initial state', () => {
     expect(counter.n).toBe(20)
     counter.n++
     expect(counter.n).toBe(21)
+  })
+
+  it('keeps reactive collection references when applying initialState', () => {
+    const useCollections = defineStore('collections', () => {
+      const arr = reactive<string[]>([])
+      const set = reactive(new Set<string>())
+      const map = reactive(new Map<string, number>())
+      const refArr = ref<string[]>([])
+      return { arr, set, map, refArr }
+    })
+
+    const pinia = createTestingPinia({
+      initialState: {
+        collections: {
+          arr: ['a', 'b'],
+          set: new Set(['x']),
+          map: new Map([['k', 1]]),
+          refArr: ['r'],
+        },
+      },
+    })
+    const store = useCollections(pinia)
+
+    expect(store.arr).toEqual(['a', 'b'])
+    expect(store.set).toEqual(new Set(['x']))
+    expect(store.map).toEqual(new Map([['k', 1]]))
+    expect(store.refArr).toEqual(['r'])
+
+    expect(toRaw(store.arr)).toBe(toRaw(pinia.state.value.collections.arr))
+    expect(toRaw(store.set)).toBe(toRaw(pinia.state.value.collections.set))
+    expect(toRaw(store.map)).toBe(toRaw(pinia.state.value.collections.map))
+    expect(toRaw(store.refArr)).toBe(
+      toRaw(pinia.state.value.collections.refArr)
+    )
+  })
+
+  it('replaces without crashing on collection type mismatches', () => {
+    const useCollections = defineStore('collections', () => {
+      const set = reactive(new Set<string>())
+      const arr = reactive<string[]>([])
+      return { set, arr }
+    })
+
+    const pinia = createTestingPinia({
+      initialState: {
+        collections: {
+          set: ['not', 'a', 'set'],
+          arr: undefined,
+        },
+      },
+    })
+    useCollections(pinia)
+
+    expect(Array.isArray(pinia.state.value.collections.set)).toBe(true)
+    expect(pinia.state.value.collections.set).toEqual(['not', 'a', 'set'])
+    expect(pinia.state.value.collections.arr).toBeUndefined()
   })
 })

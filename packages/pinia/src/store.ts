@@ -83,9 +83,13 @@ function mergeReactiveObjects<
 >(target: T, patchToApply: _DeepPartial<T>): T {
   // Handle Map instances
   if (target instanceof Map && patchToApply instanceof Map) {
+    // mutate in place to preserve the target's reference
+    target.clear()
     patchToApply.forEach((value, key) => target.set(key, value))
   } else if (target instanceof Set && patchToApply instanceof Set) {
-    // Handle Set instances
+    // Handle Set instances: mutate in place to preserve the target's
+    // reference instead of unioning the values
+    target.clear()
     patchToApply.forEach(target.add, target)
   }
 
@@ -108,12 +112,66 @@ function mergeReactiveObjects<
       const targetRef = toRaw(target)[key]
       if (isRef(targetRef) && isShallow(targetRef)) triggerRef(targetRef)
     } else {
-      // @ts-expect-error: subPatch is a valid value
-      target[key] = subPatch
+      assignCollectionInPlace(
+        target as Record<any, unknown>,
+        key,
+        targetValue,
+        subPatch
+      )
     }
   }
 
   return target
+}
+
+/**
+ * Assigns `subPatch` to `target[key]` while keeping the same reference when the
+ * current value is a reactive collection (Array, Set or Map). Collections are
+ * mutated in place so the property exposed by the store and the one held in the
+ * root pinia state never get out of sync. Other values (including refs) keep
+ * the regular replacement semantics, meaning a `ref()` holding an array can
+ * still be replaced as a whole.
+ *
+ * @param target - object holding the collection
+ * @param key - key of the collection on target
+ * @param targetValue - current value of target[key]
+ * @param subPatch - value to assign
+ */
+function assignCollectionInPlace(
+  target: Record<any, unknown>,
+  key: string,
+  targetValue: unknown,
+  subPatch: unknown
+): void {
+  // only reactive collections need to keep their identity: plain (non
+  // reactive) values are always replaced as before
+  if (!isReactive(targetValue)) {
+    target[key] = subPatch
+    return
+  }
+
+  if (Array.isArray(targetValue) && Array.isArray(subPatch)) {
+    // truncate and refill the existing array instead of replacing it
+    targetValue.length = 0
+    targetValue.push(...(subPatch as unknown[]))
+    return
+  }
+
+  if (targetValue instanceof Set && subPatch instanceof Set) {
+    targetValue.clear()
+    subPatch.forEach(targetValue.add, targetValue)
+    return
+  }
+
+  if (targetValue instanceof Map && subPatch instanceof Map) {
+    targetValue.clear()
+    subPatch.forEach((value, mapKey) => targetValue.set(mapKey, value))
+    return
+  }
+
+  // type mismatch (e.g. a Set patched with an array or `undefined`): the new
+  // value is authoritative, fall back to a plain replacement
+  target[key] = subPatch
 }
 
 const skipHydrateSymbol = __DEV__
@@ -338,7 +396,7 @@ function createSetupStore<
         // we use a patch to group all changes into one single subscription
         this.$patch(($state) => {
           // @ts-expect-error: FIXME: shouldn't error?
-          assign($state, newState)
+          mergeReactiveObjects($state, newState)
         })
       }
     : /* istanbul ignore next */
@@ -608,7 +666,7 @@ function createSetupStore<
       }
       $patch(($state) => {
         // @ts-expect-error: FIXME: shouldn't error?
-        assign($state, state)
+        mergeReactiveObjects($state, state)
       })
     },
   })

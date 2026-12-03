@@ -204,14 +204,65 @@ function mergeReactiveObjects<T extends StateTree>(
       const targetRef = toRaw(target)[key]
       if (isRef(targetRef) && isShallow(targetRef)) triggerRef(targetRef)
     } else {
-      // @ts-expect-error: subPatch is a valid value
-      target[key] =
-        //
+      assignCollectionInPlace(
+        target as Record<string, unknown>,
+        key,
+        targetValue,
         subPatch
+      )
     }
   }
 
   return target
+}
+
+/**
+ * Assigns `subPatch` to `target[key]` while keeping the same reference when the
+ * current value is a reactive collection (Array, Set or Map). Collections are
+ * mutated in place so the property exposed by the store and the one held in the
+ * root pinia state never get out of sync when applying `initialState`. Other
+ * values (including refs) keep the regular replacement semantics.
+ *
+ * @param target - object holding the collection
+ * @param key - key of the collection on target
+ * @param targetValue - current value of target[key]
+ * @param subPatch - value to assign
+ */
+function assignCollectionInPlace(
+  target: Record<string, unknown>,
+  key: string,
+  targetValue: unknown,
+  subPatch: unknown
+): void {
+  // only reactive collections need to keep their identity: plain (non
+  // reactive) values are always replaced as before
+  if (!isReactive(targetValue)) {
+    target[key] = subPatch
+    return
+  }
+
+  if (Array.isArray(targetValue) && Array.isArray(subPatch)) {
+    // truncate and refill the existing array instead of replacing it
+    targetValue.length = 0
+    targetValue.push(...subPatch)
+    return
+  }
+
+  if (targetValue instanceof Set && subPatch instanceof Set) {
+    targetValue.clear()
+    subPatch.forEach(targetValue.add, targetValue)
+    return
+  }
+
+  if (targetValue instanceof Map && subPatch instanceof Map) {
+    targetValue.clear()
+    subPatch.forEach((value, mapKey) => targetValue.set(mapKey, value))
+    return
+  }
+
+  // type mismatch (e.g. a Set patched with an array or `undefined`): the new
+  // value is authoritative, fall back to a plain replacement
+  target[key] = subPatch
 }
 
 function isPlainObject<S extends StateTree>(value: S | unknown): value is S

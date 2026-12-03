@@ -10,7 +10,16 @@ import {
   shouldHydrate,
   skipHydrate,
 } from '../src'
-import { Component, createSSRApp, inject, ref, computed, customRef } from 'vue'
+import {
+  Component,
+  createSSRApp,
+  inject,
+  ref,
+  reactive,
+  toRaw,
+  computed,
+  customRef,
+} from 'vue'
 import { renderToString, ssrInterpolate } from '@vue/server-renderer'
 import { useUserStore } from './pinia/stores/user'
 import { useCartStore } from './pinia/stores/cart'
@@ -271,6 +280,62 @@ describe('SSR', () => {
       pinia.state.value.main.name = 'Ed'
 
       expect(await renderToString(app)).toBe('<button>1;2;Ed</button>')
+    })
+  })
+
+  describe('reactive collections', () => {
+    const useCollectionStore = defineStore('collections', () => {
+      const arr = reactive<string[]>([])
+      const set = reactive(new Set<string>())
+      const map = reactive(new Map<string, number>())
+      const refArr = ref<string[]>([])
+      return { arr, set, map, refArr }
+    })
+
+    it('keeps the same collection references after hydration and writes', async () => {
+      const { pinia, app } = createMyApp({
+        ssrRender(ctx: any, push: any) {
+          push(`<p>${ssrInterpolate(ctx.store.arr.join(','))}</p>`)
+        },
+        setup() {
+          const store = useCollectionStore()
+          // mutations after hydration must act on the hydrated collection
+          store.arr.push('server')
+          return { store }
+        },
+      })
+
+      // simulated server state (e.g. serialized payload sent to the client)
+      pinia.state.value.collections = {
+        arr: ['hydrated'],
+        set: new Set(['hydrated']),
+        map: new Map([['hydrated', 1]]),
+        refArr: ['hydrated'],
+      }
+
+      const store = useCollectionStore(pinia)
+
+      expect(await renderToString(app)).toBe('<p>hydrated,server</p>')
+
+      // the store and the root pinia state share the same collection
+      expect(toRaw(store.arr)).toBe(toRaw(pinia.state.value.collections.arr))
+      expect(toRaw(store.set)).toBe(toRaw(pinia.state.value.collections.set))
+      expect(toRaw(store.map)).toBe(toRaw(pinia.state.value.collections.map))
+      expect(toRaw(store.refArr)).toBe(
+        toRaw(pinia.state.value.collections.refArr)
+      )
+
+      // object-form writes preserve the same references
+      store.$patch({
+        arr: ['patched'],
+        set: new Set(['patched']),
+        map: new Map([['patched', 2]]),
+      } as any)
+
+      expect(toRaw(store.arr)).toBe(toRaw(pinia.state.value.collections.arr))
+      expect(toRaw(store.set)).toBe(toRaw(pinia.state.value.collections.set))
+      expect(toRaw(store.map)).toBe(toRaw(pinia.state.value.collections.map))
+      expect(store.arr).toEqual(['patched'])
     })
   })
 })

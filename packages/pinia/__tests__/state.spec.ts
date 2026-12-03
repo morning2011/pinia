@@ -1,6 +1,15 @@
 import { beforeEach, describe, it, expect, vi, Mock } from 'vitest'
 import { createPinia, defineStore, setActivePinia, skipHydrate } from '../src'
-import { computed, nextTick, reactive, ref, watch, customRef } from 'vue'
+import {
+  computed,
+  nextTick,
+  reactive,
+  ref,
+  shallowRef,
+  toRaw,
+  watch,
+  customRef,
+} from 'vue'
 
 describe('State', () => {
   beforeEach(() => {
@@ -430,6 +439,222 @@ describe('State', () => {
       ['reactive:ssr', 'test'],
       ['reactive:other', 'test2'],
     ])
+  })
+
+  describe('reactive collection identity', () => {
+    const useSetupStore = defineStore('main', () => {
+      const arr = reactive<string[]>([])
+      const set = reactive(new Set<string>())
+      const map = reactive(new Map<string, number>())
+      const refArr = ref<string[]>([])
+      const refSet = ref(new Set<string>())
+      return { arr, set, map, refArr, refSet }
+    })
+
+    const useOptionsStore = defineStore('options', {
+      state: () => ({
+        arr: [] as string[],
+        set: new Set<string>(),
+        map: new Map<string, number>(),
+        refArr: [] as string[],
+      }),
+    })
+
+    it('keeps the same collection reference on setup store creation', () => {
+      const pinia = createPinia()
+      const store = useSetupStore(pinia)
+
+      expect(toRaw(store.arr)).toBe(toRaw(pinia.state.value.main.arr))
+      expect(toRaw(store.set)).toBe(toRaw(pinia.state.value.main.set))
+      expect(toRaw(store.map)).toBe(toRaw(pinia.state.value.main.map))
+      expect(toRaw(store.refArr)).toBe(toRaw(pinia.state.value.main.refArr))
+    })
+
+    it('keeps the same collection reference on hydration', () => {
+      const pinia = createPinia()
+      pinia.state.value.main = {
+        arr: ['a', 'b'],
+        set: new Set(['x']),
+        map: new Map([['k', 1]]),
+        refArr: ['r1', 'r2'],
+        refSet: new Set(['r3']),
+      } as any
+      setActivePinia(pinia)
+
+      const store = useSetupStore()
+
+      expect(store.arr).toEqual(['a', 'b'])
+      expect(store.set).toEqual(new Set(['x']))
+      expect(store.map).toEqual(new Map([['k', 1]]))
+      expect(store.refArr).toEqual(['r1', 'r2'])
+      expect(store.refSet).toEqual(new Set(['r3']))
+
+      expect(toRaw(store.arr)).toBe(toRaw(pinia.state.value.main.arr))
+      expect(toRaw(store.set)).toBe(toRaw(pinia.state.value.main.set))
+      expect(toRaw(store.map)).toBe(toRaw(pinia.state.value.main.map))
+      expect(toRaw(store.refArr)).toBe(toRaw(pinia.state.value.main.refArr))
+      expect(toRaw(store.refSet)).toBe(toRaw(pinia.state.value.main.refSet))
+    })
+
+    it('keeps the same collection reference on $patch', () => {
+      const pinia = createPinia()
+      const store = useSetupStore(pinia)
+
+      store.$patch({
+        arr: ['a', 'b'],
+        set: new Set(['x']),
+        map: new Map([['k', 1]]),
+      } as any)
+
+      expect(store.arr).toEqual(['a', 'b'])
+      expect(store.set).toEqual(new Set(['x']))
+      expect(store.map).toEqual(new Map([['k', 1]]))
+
+      expect(toRaw(store.arr)).toBe(toRaw(pinia.state.value.main.arr))
+      expect(toRaw(store.set)).toBe(toRaw(pinia.state.value.main.set))
+      expect(toRaw(store.map)).toBe(toRaw(pinia.state.value.main.map))
+    })
+
+    it('replaces instead of unioning Set/Map contents on $patch', () => {
+      const pinia = createPinia()
+      const store = useSetupStore(pinia)
+
+      store.set.add('old')
+      store.map.set('old', 0)
+      store.arr.push('old')
+
+      store.$patch({
+        set: new Set(['new']),
+        map: new Map([['new', 1]]),
+        arr: ['new'],
+      } as any)
+
+      expect([...store.set]).toEqual(['new'])
+      expect([...store.map.entries()]).toEqual([['new', 1]])
+      expect(store.arr).toEqual(['new'])
+    })
+
+    it('keeps the same collection reference on $state replacement', () => {
+      const pinia = createPinia()
+      const store = useSetupStore(pinia)
+
+      store.$state = {
+        arr: ['a'],
+        set: new Set(['x']),
+        map: new Map([['k', 1]]),
+        refArr: ['r'],
+        refSet: new Set(['rs']),
+      } as any
+
+      expect(toRaw(store.arr)).toBe(toRaw(pinia.state.value.main.arr))
+      expect(toRaw(store.set)).toBe(toRaw(pinia.state.value.main.set))
+      expect(toRaw(store.map)).toBe(toRaw(pinia.state.value.main.map))
+      expect(toRaw(store.refArr)).toBe(toRaw(pinia.state.value.main.refArr))
+      expect(toRaw(store.refSet)).toBe(toRaw(pinia.state.value.main.refSet))
+    })
+
+    it('still allows replacing the whole array held by a ref', () => {
+      const pinia = createPinia()
+      const store = useSetupStore(pinia)
+
+      store.refArr = ['whole', 'replacement']
+      expect(store.refArr).toEqual(['whole', 'replacement'])
+      expect(pinia.state.value.main.refArr).toEqual(['whole', 'replacement'])
+      expect(toRaw(store.refArr)).toBe(toRaw(pinia.state.value.main.refArr))
+
+      store.refSet = new Set(['whole'])
+      expect(store.refSet).toEqual(new Set(['whole']))
+      expect(toRaw(store.refSet)).toBe(toRaw(pinia.state.value.main.refSet))
+    })
+
+    it('preserves option store behavior on $patch and $state', () => {
+      const pinia = createPinia()
+      const store = useOptionsStore(pinia)
+
+      store.$patch({
+        arr: ['a'],
+        set: new Set(['x']),
+        map: new Map([['k', 1]]),
+      } as any)
+
+      expect(store.arr).toEqual(['a'])
+      expect(toRaw(store.arr)).toBe(toRaw(pinia.state.value.options.arr))
+      expect(toRaw(store.set)).toBe(toRaw(pinia.state.value.options.set))
+      expect(toRaw(store.map)).toBe(toRaw(pinia.state.value.options.map))
+
+      store.$state = {
+        arr: ['b'],
+        set: new Set(['y']),
+        map: new Map([['j', 2]]),
+        refArr: ['z'],
+      } as any
+
+      expect(store.arr).toEqual(['b'])
+      expect(toRaw(store.arr)).toBe(toRaw(pinia.state.value.options.arr))
+      expect(toRaw(store.set)).toBe(toRaw(pinia.state.value.options.set))
+      expect(toRaw(store.map)).toBe(toRaw(pinia.state.value.options.map))
+    })
+
+    it('keeps the same collection references on option store $reset', () => {
+      const pinia = createPinia()
+      const store = useOptionsStore(pinia)
+
+      const arrRef = toRaw(store.arr)
+      const setRef = toRaw(store.set)
+      const mapRef = toRaw(store.map)
+
+      store.arr.push('a')
+      store.set.add('x')
+      store.map.set('k', 1)
+
+      store.$reset()
+
+      expect(store.arr).toEqual([])
+      expect(store.set).toEqual(new Set())
+      expect(store.map).toEqual(new Map())
+      expect(toRaw(store.arr)).toBe(arrRef)
+      expect(toRaw(store.set)).toBe(setRef)
+      expect(toRaw(store.map)).toBe(mapRef)
+      expect(toRaw(store.arr)).toBe(toRaw(pinia.state.value.options.arr))
+      expect(toRaw(store.set)).toBe(toRaw(pinia.state.value.options.set))
+      expect(toRaw(store.map)).toBe(toRaw(pinia.state.value.options.map))
+    })
+
+    it('falls back to replacement on type mismatches', () => {
+      const pinia = createPinia()
+      const store = useSetupStore(pinia)
+
+      // a Set patched with an array must not crash and takes the new value
+      store.$patch({ set: ['not', 'a', 'set'] } as any)
+      expect(Array.isArray(pinia.state.value.main.set)).toBe(true)
+      expect(pinia.state.value.main.set).toEqual(['not', 'a', 'set'])
+
+      // a Map patched with a plain object takes the new value
+      store.$patch({ map: { k: 1 } } as any)
+      expect(pinia.state.value.main.map).toEqual({ k: 1 })
+
+      // patching a collection with undefined overrides it in the root state
+      store.$patch({ arr: undefined } as any)
+      expect(pinia.state.value.main.arr).toBeUndefined()
+    })
+
+    it('triggers shallow refs when patching arrays in place', () => {
+      const spy = vi.fn()
+      const useShallowStore = defineStore('shallow', () => {
+        const items = shallowRef<string[]>([])
+        watch(items, spy, { deep: false, flush: 'sync' })
+        return { items }
+      })
+
+      const pinia = createPinia()
+      const store = useShallowStore(pinia)
+
+      store.$patch({ items: ['a', 'b'] } as any)
+
+      expect(store.items).toEqual(['a', 'b'])
+      expect(spy).toHaveBeenCalled()
+      expect(toRaw(store.items)).toBe(toRaw(pinia.state.value.shallow.items))
+    })
   })
 
   describe('custom refs', () => {
