@@ -53,5 +53,11 @@ export const diagnostics = /*#__PURE__*/ defineDiagnostics({
       fix: 'Avoid keeping references to disposed stores. Call the useStore() function again to get the current store.',
       docs: 'https://pinia.vuejs.org/api/pinia/interfaces/StoreWithState.html#-dispose-',
     },
+    PINIA_R1009: {
+      why: (p: { id: string }) =>
+        `Two different store definitions use the same id "${p.id}". The second one silently reuses the store created by the first definition on the same Pinia instance, so its state, getters and actions are never used.`,
+      fix: 'Give each defineStore() call a unique id. If this warning comes from a dependency or a Nuxt layer that bundles its own copy of Pinia, dedupe the pinia package (e.g. with vite dedupe or npm overrides) so the store module is only evaluated once.',
+      docs: 'https://pinia.vuejs.org/core-concepts/#Defining-a-Store',
+    },
   },
 })

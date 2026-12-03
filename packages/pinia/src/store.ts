@@ -53,6 +53,10 @@ import { IS_CLIENT } from './env'
 import { patchObject } from './hmr'
 import { addSubscription, triggerSubscriptions, noop } from './subscriptions'
 import { diagnostics } from './diagnostics'
+import {
+  captureStoreCallLocation,
+  checkDuplicateStoreDefinition,
+} from './storeDefinitions'
 
 const fallbackRunWithContext = (fn: () => unknown) => fn()
 
@@ -927,6 +931,10 @@ export function defineStore(
   // the option store setup will contain the actual options in this case
   options = isSetupStore ? setupOptions : setup
 
+  // identity used to tell two different definitions apart: setup stores are
+  // identified by their setup function, option stores by their options object
+  const definitionIdentity: object = isSetupStore ? setup : options
+
   function useStore(pinia?: Pinia | null, hot?: StoreGeneric): StoreGeneric {
     const hasContext = hasInjectionContext()
     pinia =
@@ -945,6 +953,21 @@ export function defineStore(
     }
 
     pinia = activePinia!
+
+    // dev-only: detect two different definitions colliding on this id. This
+    // runs on every useStore() call, not only when the store is created,
+    // because a colliding definition reuses the already cached store.
+    // HMR updates and testing pinias are exempt. The whole check is disabled
+    // in test runs: test suites legitimately reuse the same id across
+    // independent definitions.
+    if (__DEV__ && !__TEST__ && !hot && !pinia._testing) {
+      checkDuplicateStoreDefinition(
+        pinia,
+        id,
+        definitionIdentity,
+        captureStoreCallLocation()
+      )
+    }
 
     if (!pinia._s.has(id)) {
       // creating the store registers it in `pinia._s`
