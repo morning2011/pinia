@@ -22,6 +22,8 @@ import {
   ref,
   nextTick,
   triggerRef,
+  ReactiveEffect,
+  EffectScheduler,
 } from 'vue'
 import {
   StateTree,
@@ -141,6 +143,56 @@ export function shouldHydrate(obj: any) {
   return (
     !obj || typeof obj !== 'object' || !Object.hasOwn(obj, skipHydrateSymbol)
   )
+}
+
+/**
+ * No-op scheduler used while hydration writes are applied. Replacing a watcher
+ * effect's scheduler with this drops the notification instead of queueing the
+ * watcher job.
+ */
+const noopWatcherScheduler = () => {}
+
+/**
+ * Mutes the watcher effects of a store effect scope for a synchronous window.
+ *
+ * In setup stores the user setup runs (and registers `watch()` /
+ * `watchEffect()` listeners) *before* Pinia writes the server state into the
+ * refs and reactive objects the setup returned. Those hydration writes would
+ * otherwise trigger the freshly registered watchers and make them report
+ * hydration as a user modification. This helper detaches the schedulers of the
+ * watcher effects already registered in the scope so the hydration writes are
+ * not dispatched to them. The returned function restores the original
+ * schedulers; call it in a `finally` block.
+ *
+ * Only effects that already have a scheduler are muted, i.e. `watch` /
+ * `watchEffect` effects. In Vue 3.5 `computed()` refs are first-class
+ * subscribers rather than `ReactiveEffect`s kept in `EffectScope.effects`, so
+ * computed invalidation stays untouched and getters recompute from the
+ * hydrated values.
+ *
+ * @internal
+ */
+function muteScopeWatchers(scope: EffectScope): () => void {
+  // `effects` is an internal `EffectScope` field (present at runtime but not
+  // part of the public type declarations). It holds the `ReactiveEffect`s of
+  // the `watch()` / `watchEffect()` listeners created inside this store scope.
+  const effects = (scope as unknown as { effects: ReactiveEffect[] }).effects
+  const muted: Array<{
+    effect: ReactiveEffect
+    scheduler: EffectScheduler
+  }> = []
+  for (const effect of effects) {
+    if (effect.scheduler) {
+      muted.push({ effect, scheduler: effect.scheduler })
+      effect.scheduler = noopWatcherScheduler
+    }
+  }
+
+  return () => {
+    for (const { effect, scheduler } of muted) {
+      effect.scheduler = scheduler
+    }
+  }
 }
 
 const { assign } = Object
@@ -513,80 +565,92 @@ function createSetupStore<
     pinia._e.run(() => (scope = effectScope()).run(() => setup({ action }))!)
   )!
 
-  // overwrite existing actions to support $onAction
-  for (const key in setupStore) {
-    const prop = setupStore[key]
+  // Hydration writes inside the loop below happen *after* the setup function has
+  // run and therefore after any `watch()` / `watchEffect()` listeners it
+  // registered. Mute the watcher schedulers of this scope for the duration of
+  // the property loop so applying the server state is not dispatched to those
+  // listeners as if it were a user modification. `skipHydrate()` properties are
+  // not written at all (see `shouldHydrate`), and option stores never enter the
+  // setup-store hydration branch, so both semantics are untouched.
+  const restoreScopeWatchers = muteScopeWatchers(scope)
+  try {
+    // overwrite existing actions to support $onAction
+    for (const key in setupStore) {
+      const prop = setupStore[key]
 
-    if ((isRef(prop) && !isComputed(prop)) || isReactive(prop)) {
-      // mark it as a piece of state to be serialized
-      if (__DEV__ && hot) {
-        hotState.value[key] = toRef(setupStore, key)
-        // createOptionStore directly sets the state in pinia.state.value so we
-        // can just skip that
-      } else if (!isOptionsStore) {
-        // in setup stores we must hydrate the state and sync pinia state tree with the refs the user just created
-        if (initialState && shouldHydrate(prop)) {
-          if (isRef(prop)) {
-            prop.value = initialState[key as keyof UnwrapRef<S>]
-          } else {
-            // clear keyed collections to avoid merging during hydration any
-            // default values done here rather than mergeReactiveObjects to
-            // keep `$patch` merging behavior
-            if (prop instanceof Set || prop instanceof Map) {
-              prop.clear()
-            } else if (Array.isArray(prop)) {
-              prop.length = 0
+      if ((isRef(prop) && !isComputed(prop)) || isReactive(prop)) {
+        // mark it as a piece of state to be serialized
+        if (__DEV__ && hot) {
+          hotState.value[key] = toRef(setupStore, key)
+          // createOptionStore directly sets the state in pinia.state.value so we
+          // can just skip that
+        } else if (!isOptionsStore) {
+          // in setup stores we must hydrate the state and sync pinia state tree with the refs the user just created
+          if (initialState && shouldHydrate(prop)) {
+            if (isRef(prop)) {
+              prop.value = initialState[key as keyof UnwrapRef<S>]
+            } else {
+              // clear keyed collections to avoid merging during hydration any
+              // default values done here rather than mergeReactiveObjects to
+              // keep `$patch` merging behavior
+              if (prop instanceof Set || prop instanceof Map) {
+                prop.clear()
+              } else if (Array.isArray(prop)) {
+                prop.length = 0
+              }
+              // probably a reactive object, lets recursively assign.
+              // @ts-expect-error: prop is unknown
+              mergeReactiveObjects(prop, initialState[key])
             }
-            // probably a reactive object, lets recursively assign.
-            // @ts-expect-error: prop is unknown
-            mergeReactiveObjects(prop, initialState[key])
+          }
+          // transfer the ref to the pinia state to keep everything in sync
+          pinia.state.value[$id][key] = prop
+        }
+
+        /* istanbul ignore else */
+        if (__DEV__) {
+          _hmrPayload.state.push(key)
+          const stateValue = isRef(prop) ? prop.value : prop
+          // track plain object keys unless a shallow ref keeps its value as-is
+          if (isPlainObject(stateValue) && !(isRef(prop) && isShallow(prop))) {
+            _hmrPayload.stateKeys[key] = Object.keys(stateValue)
           }
         }
-        // transfer the ref to the pinia state to keep everything in sync
-        pinia.state.value[$id][key] = prop
-      }
+        // action
+      } else if (typeof prop === 'function') {
+        const actionValue = __DEV__ && hot ? prop : action(prop as _Method, key)
+        // this a hot module replacement store because the hotUpdate method needs
+        // to do it with the right context
+        // @ts-expect-error
+        setupStore[key] = actionValue
 
-      /* istanbul ignore else */
-      if (__DEV__) {
-        _hmrPayload.state.push(key)
-        const stateValue = isRef(prop) ? prop.value : prop
-        // track plain object keys unless a shallow ref keeps its value as-is
-        if (isPlainObject(stateValue) && !(isRef(prop) && isShallow(prop))) {
-          _hmrPayload.stateKeys[key] = Object.keys(stateValue)
+        /* istanbul ignore else */
+        if (__DEV__) {
+          _hmrPayload.actions[key] = prop
         }
-      }
-      // action
-    } else if (typeof prop === 'function') {
-      const actionValue = __DEV__ && hot ? prop : action(prop as _Method, key)
-      // this a hot module replacement store because the hotUpdate method needs
-      // to do it with the right context
-      // @ts-expect-error
-      setupStore[key] = actionValue
 
-      /* istanbul ignore else */
-      if (__DEV__) {
-        _hmrPayload.actions[key] = prop
-      }
-
-      // list actions so they can be used in plugins
-      // @ts-expect-error
-      optionsForPlugin.actions[key] = prop
-    } else if (__DEV__) {
-      // add getters for devtools
-      if (isComputed(prop)) {
-        _hmrPayload.getters[key] = isOptionsStore
-          ? // @ts-expect-error
-            options.getters[key]
-          : prop
-        if (IS_CLIENT) {
-          const getters: string[] =
-            (setupStore._getters as string[]) ||
-            // @ts-expect-error: same
-            ((setupStore._getters = markRaw([])) as string[])
-          getters.push(key)
+        // list actions so they can be used in plugins
+        // @ts-expect-error
+        optionsForPlugin.actions[key] = prop
+      } else if (__DEV__) {
+        // add getters for devtools
+        if (isComputed(prop)) {
+          _hmrPayload.getters[key] = isOptionsStore
+            ? // @ts-expect-error
+              options.getters[key]
+            : prop
+          if (IS_CLIENT) {
+            const getters: string[] =
+              (setupStore._getters as string[]) ||
+              // @ts-expect-error: same
+              ((setupStore._getters = markRaw([])) as string[])
+            getters.push(key)
+          }
         }
       }
     }
+  } finally {
+    restoreScopeWatchers()
   }
 
   // add the state, getters, and action properties
