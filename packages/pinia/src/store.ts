@@ -7,6 +7,7 @@ import {
   reactive,
   DebuggerEvent,
   WatchOptions,
+  WatchStopHandle,
   UnwrapRef,
   markRaw,
   isRef,
@@ -76,6 +77,34 @@ interface MarkedAction<Fn extends _Method = _Method> {
   (...args: Parameters<Fn>): ReturnType<Fn>
   [ACTION_MARKER]: boolean
   [ACTION_NAME]: string
+}
+
+/**
+ * Flush timing of a `$subscribe()` subscription, normalized to the three
+ * schedulers supported by Vue's `watch()`. `undefined` and `'pre'` both use
+ * Vue's default pre-flush scheduler.
+ * @internal
+ */
+type SubscriptionFlush = 'pre' | 'post' | 'sync'
+
+/**
+ * A shared deep watcher serving all `$subscribe()` callbacks that share the
+ * same store, flush timing and deep traversal depth. The watcher walks the
+ * state tree once per refresh and fans the resulting direct mutation out to
+ * every callback in `callbacks`, instead of each subscription running its own
+ * deep traversal.
+ * @internal
+ */
+interface SubscriptionWatcherGroup<S extends StateTree = StateTree> {
+  flush: SubscriptionFlush
+  /** Stops the shared `watch()` effect. */
+  stop: WatchStopHandle
+  /** Callbacks subscribed with the same watcher configuration, in subscription order. */
+  callbacks: Set<SubscriptionCallback<S>>
+  /** User-provided dev-only `onTrigger` hooks, preserved per subscription. */
+  triggerHooks: Set<(event: DebuggerEvent) => void>
+  /** User-provided dev-only `onTrack` hooks, preserved per subscription. */
+  trackHooks: Set<(event: DebuggerEvent) => void>
 }
 
 function mergeReactiveObjects<
@@ -243,35 +272,21 @@ function createSetupStore<
     throw new Error('Pinia destroyed')
   }
 
-  // watcher options for $subscribe
-  const $subscribeOptions: WatchOptions = { deep: true }
-  /* istanbul ignore else */
-  if (__DEV__) {
-    $subscribeOptions.onTrigger = (event) => {
-      /* istanbul ignore else */
-      if (isListening) {
-        debuggerEvents = event
-        // avoid triggering this while the store is being built and the state is being set in pinia
-      } else if (isListening === false && !store._hotUpdating) {
-        // let patch send all the events together later
-        /* istanbul ignore else */
-        if (Array.isArray(debuggerEvents)) {
-          debuggerEvents.push(event)
-        } else {
-          console.error(
-            '🍍 debuggerEvents should be an array. This is most likely an internal Pinia bug.'
-          )
-        }
-      }
-    }
-  }
-
   // internal state
   let isListening: boolean // set to true at the end
   let isSyncListening: boolean // set to true at the end
   let subscriptions: Set<SubscriptionCallback<S>> = new Set()
   let actionSubscriptions: Set<StoreOnActionListener<Id, S, G, A>> = new Set()
   let debuggerEvents: DebuggerEvent[] | DebuggerEvent
+
+  /**
+   * Shared deep watchers for `$subscribe()`, keyed by flush timing and deep
+   * traversal depth. Subscriptions with the same key reuse one watcher, so
+   * N subscribers cause a single deep traversal of the state tree per
+   * refresh rather than N.
+   */
+  const subscriptionWatchers = new Map<string, SubscriptionWatcherGroup<S>>()
+
   const initialState = pinia.state.value[$id] as UnwrapRef<S> | undefined
 
   // avoid setting the state for option stores if it is set
@@ -351,6 +366,10 @@ function createSetupStore<
       : noop
 
   function $dispose() {
+    // stop the shared subscription watchers before the scope so their
+    // effects are cleaned up deterministically
+    subscriptionWatchers.forEach((group) => group.stop())
+    subscriptionWatchers.clear()
     scope.stop()
     subscriptions.clear()
     actionSubscriptions.clear()
@@ -362,6 +381,126 @@ function createSetupStore<
       }
     }
     pinia._s.delete($id)
+  }
+
+  /**
+   * Collects the debugger events of a state mutation into the store-level
+   * `debuggerEvents` used by the patch subscriptions. This is the shared
+   * counterpart of the `onTrigger` option previously attached to every
+   * `$subscribe()` watcher.
+   */
+  function onSubscriptionTrigger(event: DebuggerEvent) {
+    /* istanbul ignore else */
+    if (__DEV__) {
+      /* istanbul ignore else */
+      if (isListening) {
+        debuggerEvents = event
+        // avoid triggering this while the store is being built and the state is being set in pinia
+      } else if (isListening === false && !store._hotUpdating) {
+        // let patch send all the events together later
+        /* istanbul ignore else */
+        if (Array.isArray(debuggerEvents)) {
+          debuggerEvents.push(event)
+        } else {
+          console.error(
+            '🍍 debuggerEvents should be an array. This is most likely an internal Pinia bug.'
+          )
+        }
+      }
+    }
+  }
+
+  /**
+   * Builds the direct-mutation context and fans it out to every callback in
+   * a shared watcher group. The listening guard is evaluated once per group
+   * because `isListening`/`isSyncListening` are store-level flags shared by
+   * all subscriptions.
+   */
+  function emitSubscriptionGroup(
+    group: SubscriptionWatcherGroup<S>,
+    state: UnwrapRef<S>
+  ) {
+    if (group.flush === 'sync' ? isSyncListening : isListening) {
+      const mutation: SubscriptionCallbackMutation<S> = {
+        storeId: $id,
+        type: MutationType.direct,
+        events: debuggerEvents as DebuggerEvent,
+      }
+      // iterate a snapshot? No: callbacks can unsubscribe themselves
+      // (see the `subscribe once with patch` test); the Set iterator is
+      // live and deletion of the current entry is safe.
+      group.callbacks.forEach((callback) => {
+        callback(mutation, state)
+      })
+    }
+  }
+
+  /**
+   * Creates the single deep watcher shared by all `$subscribe()` calls with
+   * the same flush timing and deep traversal depth.
+   */
+  function createSubscriptionWatcherGroup(
+    flush: SubscriptionFlush,
+    deep: boolean | number | undefined
+  ): SubscriptionWatcherGroup<S> {
+    const group: SubscriptionWatcherGroup<S> = {
+      flush,
+      stop: noop as WatchStopHandle,
+      callbacks: new Set<SubscriptionCallback<S>>(),
+      triggerHooks: new Set<(event: DebuggerEvent) => void>(),
+      trackHooks: new Set<(event: DebuggerEvent) => void>(),
+    }
+
+    // The effective `deep` value is computed in `$subscribe` with the same
+    // precedence as the old `assign({}, $subscribeOptions, options)` merge:
+    // `true` by default, forwarded as-is when the option is provided (an
+    // explicit `false`/depth number/`undefined` keeps Vue's own semantics).
+    const watchOptions: WatchOptions = { deep, flush }
+
+    /* istanbul ignore else */
+    if (__DEV__) {
+      watchOptions.onTrigger = (event) => {
+        onSubscriptionTrigger(event)
+        group.triggerHooks.forEach((hook) => hook(event))
+      }
+      watchOptions.onTrack = (event) => {
+        group.trackHooks.forEach((hook) => hook(event))
+      }
+    }
+
+    group.stop = scope.run(() =>
+      watch(
+        () => pinia.state.value[$id] as UnwrapRef<S>,
+        (state) => {
+          emitSubscriptionGroup(group, state)
+        },
+        watchOptions
+      )
+    )!
+
+    return group
+  }
+
+  /**
+   * Reproduces the immediate first run of a per-subscription `watch()` with
+   * `immediate: true`. The shared watcher itself never runs immediately
+   * because it serves a group whose members may join at different times.
+   */
+  function invokeImmediateSubscription(
+    callback: SubscriptionCallback<S>,
+    flush: SubscriptionFlush,
+    state: UnwrapRef<S>
+  ) {
+    if (flush === 'sync' ? isSyncListening : isListening) {
+      callback(
+        {
+          storeId: $id,
+          type: MutationType.direct,
+          events: debuggerEvents as DebuggerEvent,
+        },
+        state
+      )
+    }
   }
 
   /**
@@ -457,30 +596,70 @@ function createSetupStore<
         return noop
       }
 
+      // Normalize the watcher configuration that affects traversal and
+      // scheduling. Subscriptions sharing the same store, flush timing and
+      // deep depth reuse one shared deep watcher.
+      const flush: SubscriptionFlush =
+        options.flush === 'sync'
+          ? 'sync'
+          : options.flush === 'post'
+            ? 'post'
+            : 'pre'
+      const deep: boolean | number | undefined =
+        'deep' in options ? options.deep : true
+      const groupKey = `${flush}:${String(deep)}`
+
+      let group = subscriptionWatchers.get(groupKey)
+      if (!group) {
+        group = createSubscriptionWatcherGroup(flush, deep)
+        subscriptionWatchers.set(groupKey, group)
+      }
+      const watcherGroup = group
+
+      watcherGroup.callbacks.add(callback)
+      /* istanbul ignore else */
+      if (__DEV__) {
+        if (options.onTrigger) {
+          watcherGroup.triggerHooks.add(options.onTrigger)
+        }
+        if (options.onTrack) {
+          watcherGroup.trackHooks.add(options.onTrack)
+        }
+      }
+
       const removeSubscription = addSubscription(
         subscriptions,
         callback,
         options.detached,
-        () => stopWatcher()
-      )
-      const stopWatcher = scope.run(() =>
-        watch(
-          () => pinia.state.value[$id] as UnwrapRef<S>,
-          (state) => {
-            if (options.flush === 'sync' ? isSyncListening : isListening) {
-              callback(
-                {
-                  storeId: $id,
-                  type: MutationType.direct,
-                  events: debuggerEvents as DebuggerEvent,
-                },
-                state
-              )
+        () => {
+          watcherGroup.callbacks.delete(callback)
+          /* istanbul ignore else */
+          if (__DEV__) {
+            if (options.onTrigger) {
+              watcherGroup.triggerHooks.delete(options.onTrigger)
             }
-          },
-          assign({}, $subscribeOptions, options)
+            if (options.onTrack) {
+              watcherGroup.trackHooks.delete(options.onTrack)
+            }
+          }
+          // release the shared watcher once the last subscriber leaves so
+          // unmount/unsubscribe fully unbind the listening work
+          if (watcherGroup.callbacks.size === 0) {
+            watcherGroup.stop()
+            subscriptionWatchers.delete(groupKey)
+          }
+        }
+      )
+
+      // `immediate` is resolved per subscriber: the shared watcher is created
+      // once for the group and its first run only collects dependencies.
+      if (options.immediate) {
+        invokeImmediateSubscription(
+          callback,
+          flush,
+          pinia.state.value[$id] as UnwrapRef<S>
         )
-      )!
+      }
 
       return removeSubscription
     },
