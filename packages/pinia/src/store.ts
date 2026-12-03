@@ -232,6 +232,11 @@ function createSetupStore<
   isOptionsStore?: boolean
 ): Store<Id, S, G, A> {
   let scope!: EffectScope
+  // Scope that owns the reactive effects created by the current setup
+  // definition (computed getters, watchers started in the setup). It is
+  // rotated on HMR: when a new definition is applied, the previous scope is
+  // stopped and the new definition's scope is adopted by this store.
+  let setupScope!: EffectScope
 
   const optionsForPlugin: DefineStoreOptionsInPlugin<Id, S, G, A> = assign(
     { actions: {} as A },
@@ -351,6 +356,9 @@ function createSetupStore<
       : noop
 
   function $dispose() {
+    // end the current setup definition's effects first, then the store-level
+    // scope hosting `$subscribe` watchers and plugin effects
+    setupScope.stop()
     scope.stop()
     subscriptions.clear()
     actionSubscriptions.clear()
@@ -508,10 +516,34 @@ function createSetupStore<
   const runWithContext =
     (pinia._a && pinia._a.runWithContext) || fallbackRunWithContext
 
+  // Create the store's scopes as children of the pinia scope so they are
+  // disposed together with the pinia instance and never inherit a component
+  // scope. `scope` owns store-level resources (`$subscribe` watchers and
+  // plugins); `setupScope` owns the effects of the setup definition and is
+  // rotated when the store is hot-updated.
   // TODO: idea create skipSerialize that marks properties as non serializable and they are skipped
   const setupStore = runWithContext(() =>
-    pinia._e.run(() => (scope = effectScope()).run(() => setup({ action }))!)
+    pinia._e.run(() => {
+      scope = effectScope()
+      setupScope = effectScope()
+      return setupScope.run(() => setup({ action }))!
+    })
   )!
+
+  // Expose the scopes on the raw store so `_hotUpdate` can adopt the new
+  // definition's setup scope and release the temporary HMR store scope.
+  Object.defineProperty(toRaw(store), '_scope', {
+    value: scope,
+    configurable: true,
+    enumerable: false,
+    writable: true,
+  })
+  Object.defineProperty(toRaw(store), '_setupScope', {
+    value: setupScope,
+    configurable: true,
+    enumerable: false,
+    writable: true,
+  })
 
   // overwrite existing actions to support $onAction
   for (const key in setupStore) {
@@ -619,6 +651,10 @@ function createSetupStore<
     store._hotUpdate = markRaw((newStore) => {
       store._hotUpdating = true
 
+      // scopes of the temporary store that built the new definition
+      const nextSetupScope = toRaw(newStore)._setupScope
+      const hotStoreScope = toRaw(newStore)._scope
+
       // remove deleted getters and actions first so a key that becomes
       // another kind of property isn't deleted after being set below
       Object.keys(store._hmrPayload.getters).forEach((key) => {
@@ -720,11 +756,19 @@ function createSetupStore<
       for (const getterName in newStore._hmrPayload.getters) {
         const getter: _Method = newStore._hmrPayload.getters[getterName]
         const getterValue = isOptionsStore
-          ? // special handling of options api
+          ? // special handling of options api. Create the computed in the new
+            // definition's scope so it is released together with this HMR
+            // generation instead of leaking as a detached effect.
+            (nextSetupScope?.run(() =>
+              computed(() => {
+                setActivePinia(pinia)
+                return getter.call(store, store)
+              })
+            ) ??
             computed(() => {
               setActivePinia(pinia)
               return getter.call(store, store)
-            })
+            }))
           : getter
 
         // @ts-expect-error: getterName is a string
@@ -736,6 +780,21 @@ function createSetupStore<
       // update the values used in devtools and to allow deleting new properties later on
       store._hmrPayload = newStore._hmrPayload
       store._getters = newStore._getters
+
+      // Transfer scope ownership to the new definition: stop the previous
+      // setup scope so the old definition's watchers/computeds (and their
+      // `onScopeDispose` cleanups) end at replacement, then adopt the new
+      // definition's scope as this store's current setup scope. The temporary
+      // store's own scope only hosts its plugins and store-level watchers and
+      // is released now that its definition has been moved onto `store`.
+      if (nextSetupScope) {
+        setupScope.stop()
+        setupScope = nextSetupScope
+        hotStoreScope?.stop()
+        // keep the exposed reference in sync for introspection / future cycles
+        toRaw(store)._setupScope = setupScope
+      }
+
       store._hotUpdating = false
     })
   }

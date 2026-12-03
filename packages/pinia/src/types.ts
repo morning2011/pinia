@@ -1,6 +1,7 @@
 import type {
   ComputedRef,
   DebuggerEvent,
+  EffectScope,
   Ref,
   UnwrapRef,
   WatchOptions,
@@ -300,6 +301,25 @@ export interface StoreProperties<Id extends string> {
     actions: _ActionsTree
     getters: _ActionsTree
   }
+
+  /**
+   * Effect scope owning the store-level resources (`$subscribe` watchers and
+   * plugin effects). It lives for the whole store instance and is stopped by
+   * `$dispose()`.
+   *
+   * @internal
+   */
+  _scope?: EffectScope
+
+  /**
+   * Effect scope owning the reactive effects (computed getters, watchers)
+   * created by the current setup definition. On HMR it is replaced by the new
+   * definition's scope and the previous one is stopped when the update is
+   * applied; it is also stopped by `$dispose()`.
+   *
+   * @internal
+   */
+  _setupScope?: EffectScope
 }
 
 /**
