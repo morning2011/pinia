@@ -438,7 +438,9 @@ function addStoreToDevtools(app: App, store: StoreGeneric) {
             title: formatMutationType(type),
             data: assign(
               { store: formatDisplay(store.$id) },
-              formatEventData(events)
+              // `state` lets the formatter resolve each event target to its
+              // full path in the store state tree (nested objects/collections).
+              formatEventData(events, state)
             ),
             groupId: activeAction,
           }

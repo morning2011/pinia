@@ -2,6 +2,7 @@ import { MutationType, StoreGeneric } from '../types'
 import { DebuggerEvent } from 'vue'
 import { Pinia } from '../rootStore'
 import { isPinia, isWritableComputed } from './utils'
+import { formatTimelineChanges } from './eventPath'
 
 // types from devtools-api
 interface StateBase {
@@ -170,35 +171,58 @@ export function formatStoreForInspectorState(
   return state
 }
 
+/**
+ * Formats the debugger events collected for a timeline entry.
+ *
+ * Every event is resolved against the store state tree (`state`) so the change
+ * carries its **full path** (e.g. `user.addr.city` or `list[0].tag`) instead of
+ * only the leaf key. This keeps nested objects and collections from overwriting
+ * each other in the aggregated `oldValue`/`newValue` maps.
+ *
+ * Both shapes Pinia delivers are supported: a single {@link DebuggerEvent} for
+ * direct state mutations and an array of events for `$patch` calls.
+ *
+ * @param events - one debugger event or a batch of them
+ * @param state - the store state tree the events were triggered against
+ */
 export function formatEventData(
-  events: DebuggerEvent[] | DebuggerEvent | undefined
-) {
+  events: DebuggerEvent[] | DebuggerEvent | undefined,
+  state?: unknown
+): Record<string, any> {
   if (!events) return {}
-  if (Array.isArray(events)) {
-    // TODO: handle add and delete for arrays and objects
-    return events.reduce(
-      (data, event) => {
-        data.keys.push(event.key)
-        data.operations.push(event.type)
-        data.oldValue[event.key] = event.oldValue
-        data.newValue[event.key] = event.newValue
-        return data
-      },
-      {
-        oldValue: {} as Record<string, any>,
-        keys: [] as string[],
-        operations: [] as string[],
-        newValue: {} as Record<string, any>,
-      }
-    )
-  } else {
-    return {
-      operation: formatDisplay(events.type),
-      key: formatDisplay(events.key),
-      oldValue: events.oldValue,
-      newValue: events.newValue,
-    }
+
+  const changes = formatTimelineChanges(events, state)
+  const isSingleEvent = !Array.isArray(events)
+
+  const data: Record<string, any> = {
+    // Path-annotated, one entry per event: the accurate add/delete/set result
+    // shown by the timeline.
+    changes,
+    // Aggregated views keyed by the full path. Previously these were keyed by
+    // the raw leaf `event.key`, so nested properties sharing a name (e.g.
+    // `a.name` and `b.name`) overwrote each other.
+    keys: changes.map((change) => change.path),
+    operations: changes.map((change) => String(change.type)),
+    oldValue: {} as Record<string, any>,
+    newValue: {} as Record<string, any>,
   }
+
+  for (const change of changes) {
+    data.oldValue[change.path] = change.oldValue
+    data.newValue[change.path] = change.newValue
+  }
+
+  if (isSingleEvent && changes.length === 1) {
+    const change = changes[0]
+    // Keep the compact single-event representation used by the timeline
+    // inspector, but report the complete path instead of the leaf key.
+    data.operation = formatDisplay(String(change.type))
+    data.key = formatDisplay(change.path)
+    data.oldValue = change.oldValue
+    data.newValue = change.newValue
+  }
+
+  return data
 }
 
 export function formatMutationType(type: MutationType): string {
